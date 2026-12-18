@@ -1,0 +1,169 @@
+name: Build Vertron Browser for Windows
+
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Locate or extract the Windows app
+        shell: pwsh
+        run: |
+          $workspace = $env:GITHUB_WORKSPACE
+          $project = $null
+
+          function Find-VertronPackage([string]$root) {
+            $candidates = Get-ChildItem -Path $root -Filter 'package.json' -File -Recurse -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.FullName -notmatch '[\\/](\.git|node_modules)[\\/]'
+              }
+
+            foreach ($candidate in $candidates) {
+              try {
+                $config = Get-Content -LiteralPath $candidate.FullName -Raw | ConvertFrom-Json
+                if (
+                  $config.scripts.dist -and
+                  $config.main -eq 'src/main.js' -and
+                  (Test-Path (Join-Path $candidate.DirectoryName 'src/main.js')) -and
+                  (Test-Path (Join-Path $candidate.DirectoryName 'src/renderer.js')) -and
+                  (Test-Path (Join-Path $candidate.DirectoryName 'src/preload.js')) -and
+                  (Test-Path (Join-Path $candidate.DirectoryName 'src/index.html')) -and
+                  (Test-Path (Join-Path $candidate.DirectoryName 'src/style.css'))
+                ) {
+                  return $candidate
+                }
+                else {
+                  Write-Host "Ignorando projeto incompleto: $($candidate.DirectoryName)"
+                }
+              }
+              catch {
+                Write-Host "Ignorando package.json inválido: $($candidate.FullName)"
+              }
+            }
+
+            return $null
+          }
+
+          # Primeiro tenta encontrar o projeto já extraído no repositório.
+          $project = Find-VertronPackage $workspace
+
+          # Se o repositório contiver apenas o ZIP do projeto, extrai e procura novamente.
+          if (-not $project) {
+            $archives = Get-ChildItem -Path $workspace -Filter '*.zip' -File -Recurse |
+              Where-Object {
+                $_.Name -notlike 'logs_*' -and
+                $_.FullName -notmatch '[\\/](\.git|node_modules)[\\/]'
+              }
+
+            $index = 0
+            foreach ($archive in $archives) {
+              $index++
+              $destination = Join-Path $env:RUNNER_TEMP "vertron-source-$index"
+              New-Item -ItemType Directory -Force -Path $destination | Out-Null
+
+              Write-Host "Extraindo: $($archive.FullName)"
+              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination -Force
+
+              $project = Find-VertronPackage $destination
+              if ($project) {
+                break
+              }
+            }
+          }
+
+          if (-not $project) {
+            Write-Error "Não encontrei um projeto Windows completo. O repositório precisa conter src/main.js, src/renderer.js, src/preload.js, src/index.html, src/style.css e package.json; ou precisa conter o ZIP completo do Vertron Browser. O package.json sozinho não é suficiente."
+            exit 1
+          }
+
+          $projectDir = Split-Path -Parent $project.FullName
+          Write-Host "Projeto encontrado em: $projectDir"
+          "PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify project files
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+
+          $required = @('src/main.js', 'src/renderer.js', 'src/preload.js', 'src/index.html', 'src/style.css', 'assets/icon.ico')
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              Write-Error "Arquivo obrigatório não encontrado: $file"
+              exit 1
+            }
+          }
+
+          if (-not (Test-Path 'src/index.html')) {
+            Write-Error 'src/index.html não encontrado.'
+            exit 1
+          }
+
+          if (-not (Test-Path 'package.json')) {
+            Write-Error 'package.json não encontrado.'
+            exit 1
+          }
+
+          Write-Host 'Arquivos principais encontrados.'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          npm install --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Build Windows installer and portable app
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          npm run dist
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Verify generated installers
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:PROJECT_DIR 'dist'
+          if (-not (Test-Path $dist)) {
+            Write-Error 'A pasta dist não foi criada.'
+            exit 1
+          }
+
+          $executables = Get-ChildItem -Path $dist -Filter '*.exe' -File
+          if (-not $executables) {
+            Write-Error 'Nenhum instalador ou executável portátil .exe foi gerado.'
+            Get-ChildItem -Path $dist -Recurse | ForEach-Object { Write-Host $_.FullName }
+            exit 1
+          }
+
+          $executables | ForEach-Object { Write-Host "Gerado: $($_.Name)" }
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: VertronBrowser-Windows
+          path: ${{ env.PROJECT_DIR }}/dist/*.exe
+          if-no-files-found: error
+          retention-days: 14
