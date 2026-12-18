@@ -38,7 +38,7 @@ jobs:
           function Find-VertronPackage([string]$root) {
             $candidates = Get-ChildItem -Path $root -Filter 'package.json' -File -Recurse -ErrorAction SilentlyContinue |
               Where-Object {
-                $_.FullName -notmatch '[\\/](\.git|node_modules)[\\/]'
+                $_.FullName -notmatch '[\/](\.git|node_modules)[\/]'
               }
 
             foreach ($candidate in $candidates) {
@@ -67,15 +67,12 @@ jobs:
             return $null
           }
 
-          # Primeiro tenta encontrar o projeto já extraído no repositório.
           $project = Find-VertronPackage $workspace
-
-          # Se o repositório contiver apenas o ZIP do projeto, extrai e procura novamente.
           if (-not $project) {
             $archives = Get-ChildItem -Path $workspace -Filter '*.zip' -File -Recurse |
               Where-Object {
                 $_.Name -notlike 'logs_*' -and
-                $_.FullName -notmatch '[\\/](\.git|node_modules)[\\/]'
+                $_.FullName -notmatch '[\/](\.git|node_modules)[\/]'
               }
 
             $index = 0
@@ -83,19 +80,15 @@ jobs:
               $index++
               $destination = Join-Path $env:RUNNER_TEMP "vertron-source-$index"
               New-Item -ItemType Directory -Force -Path $destination | Out-Null
-
               Write-Host "Extraindo: $($archive.FullName)"
               Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination -Force
-
               $project = Find-VertronPackage $destination
-              if ($project) {
-                break
-              }
+              if ($project) { break }
             }
           }
 
           if (-not $project) {
-            Write-Error "Não encontrei um projeto Windows completo. O repositório precisa conter src/main.js, src/renderer.js, src/preload.js, src/index.html, src/style.css e package.json; ou precisa conter o ZIP completo do Vertron Browser. O package.json sozinho não é suficiente."
+            Write-Error 'Não encontrei o projeto Windows completo no repositório nem em um ZIP.'
             exit 1
           }
 
@@ -107,25 +100,13 @@ jobs:
         shell: pwsh
         run: |
           Set-Location $env:PROJECT_DIR
-
-          $required = @('src/main.js', 'src/renderer.js', 'src/preload.js', 'src/index.html', 'src/style.css', 'assets/icon.ico')
+          $required = @('src/main.js', 'src/renderer.js', 'src/preload.js', 'src/index.html', 'src/style.css', 'assets/icon.ico', 'package.json')
           foreach ($file in $required) {
             if (-not (Test-Path $file)) {
               Write-Error "Arquivo obrigatório não encontrado: $file"
               exit 1
             }
           }
-
-          if (-not (Test-Path 'src/index.html')) {
-            Write-Error 'src/index.html não encontrado.'
-            exit 1
-          }
-
-          if (-not (Test-Path 'package.json')) {
-            Write-Error 'package.json não encontrado.'
-            exit 1
-          }
-
           Write-Host 'Arquivos principais encontrados.'
 
       - name: Install dependencies
@@ -133,9 +114,14 @@ jobs:
         run: |
           Set-Location $env:PROJECT_DIR
           npm install --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check syntax
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          npm run check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Set version for this release
         shell: pwsh
@@ -164,10 +150,9 @@ jobs:
           else {
             Write-Host "A tag $tag já existe; vou usá-la para publicar a Release."
           }
-      - name: Build and publish Release with auto-update files
+
+      - name: Configure GitHub as update provider
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           Set-Location $env:PROJECT_DIR
           $packagePath = Join-Path $env:PROJECT_DIR 'package.json'
@@ -181,31 +166,51 @@ jobs:
           })
           $pkg.build | Add-Member -MemberType NoteProperty -Name publish -Value $publishConfig -Force
           $pkg | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $packagePath -Encoding utf8
-          npx electron-builder --win nsis portable --publish always
+
+      - name: Build and publish NSIS installer plus latest.yml
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Set-Location $env:PROJECT_DIR
+          npx electron-builder --win nsis --publish always
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify generated installers
+      - name: Build portable version
         shell: pwsh
         run: |
+          Set-Location $env:PROJECT_DIR
+          npx electron-builder --win portable --publish never -c.directories.output=dist-portable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify update feed and upload portable version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Set-Location $env:PROJECT_DIR
+          $tag = "v$env:APP_VERSION"
+          $repository = $env:GITHUB_REPOSITORY
           $dist = Join-Path $env:PROJECT_DIR 'dist'
-          if (-not (Test-Path $dist)) {
-            Write-Error 'A pasta dist não foi criada.'
-            exit 1
-          }
-
-          $executables = Get-ChildItem -Path $dist -Filter '*.exe' -File
-          if (-not $executables) {
-            Write-Error 'Nenhum instalador ou executável portátil .exe foi gerado.'
-            Get-ChildItem -Path $dist -Recurse | ForEach-Object { Write-Host $_.FullName }
-            exit 1
-          }
-
-          $executables | ForEach-Object { Write-Host "Gerado: $($_.Name)" }
           if (-not (Test-Path (Join-Path $dist 'latest.yml'))) {
-            Write-Error 'latest.yml (feed do atualizador) não foi gerado.'
+            Write-Error 'latest.yml não foi gerado pelo build NSIS.'
             exit 1
           }
-          Write-Host 'Feed de atualização latest.yml encontrado.'
+
+          $release = gh release view $tag --repo $repository --json assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($release.assets.name -contains 'latest.yml')) {
+            Write-Error "A Release $tag não contém latest.yml; atualização automática não funcionaria."
+            exit 1
+          }
+
+          $portable = @(Get-ChildItem -LiteralPath (Join-Path $env:PROJECT_DIR 'dist-portable') -Filter '*portable.exe' -File | ForEach-Object { $_.FullName })
+          if (-not $portable) {
+            Write-Error 'A versão portátil não foi gerada.'
+            exit 1
+          }
+          gh release upload $tag @portable --clobber --repo $repository
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows installers
         uses: actions/upload-artifact@v4
@@ -214,5 +219,6 @@ jobs:
           path: |
             ${{ env.PROJECT_DIR }}/dist/*.exe
             ${{ env.PROJECT_DIR }}/dist/latest.yml
+            ${{ env.PROJECT_DIR }}/dist-portable/*.exe
           if-no-files-found: error
           retention-days: 14
