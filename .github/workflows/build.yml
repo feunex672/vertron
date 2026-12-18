@@ -155,14 +155,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           Set-Location $env:PROJECT_DIR
-          $owner = '${{ github.repository_owner }}'
-          $repo = '${{ github.event.repository.name }}'
-          npx electron-builder --win nsis portable --publish always `
-            -c.publish.provider=github `
-            -c.publish.owner=$owner `
-            -c.publish.repo=$repo `
-            -c.publish.releaseType=release
+          $packagePath = Join-Path $env:PROJECT_DIR 'package.json'
+          $pkg = Get-Content -LiteralPath $packagePath -Raw | ConvertFrom-Json
+          $repoParts = $env:GITHUB_REPOSITORY.Split('/')
+          $publishConfig = @(@{
+            provider = 'github'
+            owner = $repoParts[0]
+            repo = $repoParts[1]
+            releaseType = 'release'
+          })
+          $pkg.build | Add-Member -MemberType NoteProperty -Name publish -Value $publishConfig -Force
+          $pkg | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $packagePath -Encoding utf8
+          npx electron-builder --win nsis portable --publish always
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify generated installers
         shell: pwsh
         run: |
