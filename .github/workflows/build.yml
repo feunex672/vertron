@@ -1,4 +1,4 @@
-name: Build Vertron Browser for Windows
+name: Build and Release Vertron Browser
 
 'on':
   workflow_dispatch:
@@ -9,8 +9,12 @@ name: Build Vertron Browser for Windows
       - '**'
       - '.github/workflows/build.yml'
 
+concurrency:
+  group: vertron-release
+  cancel-in-progress: false
+
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -133,15 +137,32 @@ jobs:
             exit $LASTEXITCODE
           }
 
-      - name: Build Windows installer and portable app
+      - name: Set version for this release
         shell: pwsh
         run: |
           Set-Location $env:PROJECT_DIR
-          npm run dist
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $parts = $pkg.version.Split('.')
+          $version = "$($parts[0]).$($parts[1]).$($env:GITHUB_RUN_NUMBER)"
+          npm version $version --no-git-tag-version --allow-same-version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Versão desta build: $version"
 
+      - name: Build and publish Release with auto-update files
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Set-Location $env:PROJECT_DIR
+          $owner = '${{ github.repository_owner }}'
+          $repo = '${{ github.event.repository.name }}'
+          npx electron-builder --win nsis portable --publish always `
+            -c.publish.provider=github `
+            -c.publish.owner=$owner `
+            -c.publish.repo=$repo `
+            -c.publish.releaseType=release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify generated installers
         shell: pwsh
         run: |
@@ -159,11 +180,18 @@ jobs:
           }
 
           $executables | ForEach-Object { Write-Host "Gerado: $($_.Name)" }
+          if (-not (Test-Path (Join-Path $dist 'latest.yml'))) {
+            Write-Error 'latest.yml (feed do atualizador) não foi gerado.'
+            exit 1
+          }
+          Write-Host 'Feed de atualização latest.yml encontrado.'
 
       - name: Upload Windows installers
         uses: actions/upload-artifact@v4
         with:
           name: VertronBrowser-Windows
-          path: ${{ env.PROJECT_DIR }}/dist/*.exe
+          path: |
+            ${{ env.PROJECT_DIR }}/dist/*.exe
+            ${{ env.PROJECT_DIR }}/dist/latest.yml
           if-no-files-found: error
           retention-days: 14
