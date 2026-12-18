@@ -167,6 +167,19 @@ jobs:
           $pkg.build | Add-Member -MemberType NoteProperty -Name publish -Value $publishConfig -Force
           $pkg | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $packagePath -Encoding utf8
 
+      - name: Ensure release exists before uploading build assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "v$env:APP_VERSION"
+          $repository = $env:GITHUB_REPOSITORY
+          gh release view $tag --repo $repository *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $repository --title "Vertron Browser $env:APP_VERSION" --notes "Instaladores e arquivos de atualização do Vertron Browser $env:APP_VERSION."
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Build and publish NSIS installer plus latest.yml
         shell: pwsh
         env:
@@ -180,7 +193,11 @@ jobs:
         shell: pwsh
         run: |
           Set-Location $env:PROJECT_DIR
-          npx electron-builder --win portable --publish never -c.directories.output=dist-portable
+          $packagePath = Join-Path $env:PROJECT_DIR 'package.json'
+          $pkg = Get-Content -LiteralPath $packagePath -Raw | ConvertFrom-Json
+          $pkg.build.directories.output = 'dist-portable'
+          $pkg | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $packagePath -Encoding utf8
+          npx electron-builder --win portable --publish never
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish and verify update assets
