@@ -183,7 +183,7 @@ jobs:
           npx electron-builder --win portable --publish never -c.directories.output=dist-portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify update feed and upload portable version
+      - name: Publish and verify update assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -197,11 +197,10 @@ jobs:
             exit 1
           }
 
-          $release = gh release view $tag --repo $repository --json assets | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($release.assets.name -contains 'latest.yml')) {
-            Write-Error "A Release $tag não contém latest.yml; atualização automática não funcionaria."
-            exit 1
+          gh release view $tag --repo $repository *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $repository --title "Vertron Browser $env:APP_VERSION" --notes "Instaladores e arquivos de atualização do Vertron Browser $env:APP_VERSION."
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
           $portable = @(Get-ChildItem -LiteralPath (Join-Path $env:PROJECT_DIR 'dist-portable') -Filter '*portable.exe' -File | ForEach-Object { $_.FullName })
@@ -209,8 +208,27 @@ jobs:
             Write-Error 'A versão portátil não foi gerada.'
             exit 1
           }
-          gh release upload $tag @portable --clobber --repo $repository
+
+          $releaseAssets = @(
+            Get-ChildItem -LiteralPath $dist -File | Where-Object {
+              $_.Name -ne 'latest.yml' -and ($_.Extension -eq '.exe' -or $_.Name -match '\.blockmap$')
+            } | ForEach-Object { $_.FullName }
+          ) + $portable
+          foreach ($asset in $releaseAssets) {
+            gh release upload $tag $asset --clobber --repo $repository
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # Envia o manifesto por último para ele nunca apontar para arquivos ainda ausentes.
+          gh release upload $tag (Join-Path $dist 'latest.yml') --clobber --repo $repository
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $release = gh release view $tag --repo $repository --json assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($release.assets.name -contains 'latest.yml')) {
+            Write-Error "Falha ao publicar latest.yml na Release $tag."
+            exit 1
+          }
 
       - name: Upload Windows installers
         uses: actions/upload-artifact@v4
